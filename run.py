@@ -113,9 +113,9 @@ class Bot:
         self.logger.info(f"ACCOUNT MODE: {c.account_mode}  |  SHADOW MODE: {c.shadow_mode}")
         self.logger.info(f"STRATEGY: Rise/Fall on {c.symbols} | lengths {c.durations[0]}-{c.durations[-1]} min "
                          f"| council of {len(next(iter(self.councils.values())).names)} voters, decides each minute close")
-        self.logger.info(f"COUNCIL: side p>={c.council_min_prob} agreement>={c.council_min_agreement} "
-                         f"after {c.council_min_scored} settled predictions per length | MONTE CARLO: {c.mc_paths} paths, "
-                         f"win p>={c.mc_min_win_prob}, drift doubt {c.mc_drift_uncertainty} | payout floor {c.min_payout_multiplier}x")
+        self.logger.info(f"RULE: trade when more than {c.council_min_agreement:.0%} of the council's model weight agrees "
+                         f"on a side | MONTE CARLO ({c.mc_paths} paths) picks the length among the agreed ones "
+                         f"| agent vetoes only on its own losing record | payout floor {c.min_payout_multiplier}x")
         if hasattr(self.staking, "ladder"):
             self.logger.info(f"STAKE LADDER (after 0,1,2.. losses): {self.staking.ladder()} "
                              f"| target={c.target_profit} stop_loss={c.stop_loss} halt={c.session_halt}")
@@ -144,11 +144,35 @@ class Bot:
         self.sm.transition(State.READY)
         self.logger.info("BOT READY -- the council decides at every 1-minute close")
 
+    async def _history(self, symbol: str, minutes: int) -> list[dict]:
+        """The last `minutes` 1-minute candles, fetched backwards page by page
+        (Deriv returns about 2000 per request). Stops early if Deriv has no
+        older data."""
+        by_epoch: dict[int, dict] = {}
+        end: int | str = "latest"
+        pages = 0
+        while len(by_epoch) < minutes and pages < 60:
+            pages += 1
+            page = await self.client.get_candle_history(symbol, MINUTE, min(5000, minutes - len(by_epoch) + 1), end)
+            new = [cd for cd in page if cd["epoch"] not in by_epoch]
+            if not new:
+                break
+            for cd in new:
+                by_epoch[cd["epoch"]] = cd
+            oldest = min(cd["epoch"] for cd in page)
+            if end != "latest" and oldest >= int(end):
+                break
+            end = oldest - 1
+            await asyncio.sleep(0.2)                     # gentle on Deriv's rate limits
+        candles = sorted(by_epoch.values(), key=lambda cd: cd["epoch"])
+        return candles[-minutes:]
+
     async def _warm_council(self, symbol: str) -> None:
         """Replay recent 1-minute candles so the council starts trained."""
-        candles = await self.client.get_candle_history(symbol, MINUTE, self.cfg.council_history_minutes)
+        candles = await self._history(symbol, self.cfg.council_history_minutes + 1)
         now_minute = int(time.time()) // MINUTE * MINUTE
         closed = [c for c in candles if c["epoch"] < now_minute]       # drop the still-forming candle
+        closed = closed[-self.cfg.council_history_minutes:]
         council = self.councils[symbol]
         t0 = time.time()
 
@@ -160,9 +184,15 @@ class Bot:
             self._last_fed[symbol] = closed[-1]["epoch"]
             self.last_price[symbol] = closed[-1]["close"]
         top = ", ".join(f"{r['model']} {r['weight']:.2f}" for r in council.leaderboard(min(5, self.D), 4))
-        self.logger.info(f"{symbol}: council trained on {len(closed)} minutes in {time.time() - t0:.0f}s "
+        days = len(closed) / 1440
+        self.logger.info(f"{symbol}: council trained on {len(closed)} minutes ({days:.1f} days) in {time.time() - t0:.0f}s "
                          f"| settled predictions per length: {int(council.scored.min())} "
                          f"| regime now: {council.hmm().regime_summary()} | loudest at 5m: {top}")
+        v = council.view
+        if v is not None:
+            self.logger.info(f"{symbol}: agreement now by length: "
+                             + " ".join(f"{d}m:{'R' if v.raw_pooled[d - 1] > 0.5 else 'F'}{v.agreement[d - 1]:.0%}"
+                                        for d in self.cfg.durations))
 
     def _rebuild_agent(self) -> None:
         rows = self.storage.settled_for_agent()
@@ -509,9 +539,11 @@ class Bot:
                 "minutes_seen": council.t,
                 "settled_predictions_min": int(council.scored.min()),
                 "regime": council.hmm().regime_summary(),
-                "p_rise_by_length": None if v is None else {d: round(float(v.pooled[d - 1]), 3) for d in self.cfg.durations},
+                "lean_by_length": None if v is None else {
+                    d: ("RISE" if v.raw_pooled[d - 1] > 0.5 else "FALL") for d in self.cfg.durations},
                 "agreement_by_length": None if v is None else {d: round(float(v.agreement[d - 1]), 2) for d in self.cfg.durations},
-                "self_trust_by_length": {d: round(float(council.pool_slope()[d - 1]), 2) for d in self.cfg.durations},
+                "info_only_p_rise_by_length": None if v is None else {
+                    d: round(float(v.raw_pooled[d - 1]), 3) for d in self.cfg.durations},
                 f"models_at_{mid}m": council.leaderboard(mid),
                 "last_decision": self.last_decision.get(symbol),
             }

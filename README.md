@@ -6,12 +6,13 @@ RF trades Deriv **Rise/Fall** contracts (CALL/PUT). It is built on QE's infrastr
 
 At every 1-minute close, for each symbol, while no contract is open:
 
-1. **The council votes.** Twelve models and a "no-edge" baseline each give a probability that the price will be higher after 1, 2, ... 10 minutes. Their votes are weighted by how well each model has scored recently, then pooled into one probability per length.
-2. **Rise, fall or wait.** The council picks the side its pooled probabilities lean toward. It trades only where the chosen side reaches `COUNCIL_MIN_PROB` (default 55%) and at least `COUNCIL_MIN_AGREEMENT` (60%) of the model weight agrees.
-3. **The Monte Carlo picks the length.** It simulates 20,000 paths over the next 10 minutes and counts, for every length, how often the chosen side wins. It picks the length that wins most often. A shorter length wins a near-tie.
-4. **The reward agent has the final say.** It looks up its own record for this situation (symbol, how strong the call is, how much the models agree) and length. It takes the trade, switches to a length that has paid better here, or skips.
-5. **Deriv quote.** The bot gets a real CALL/PUT price. It refuses anything paying below `MIN_PAYOUT_MULTIPLIER` (1.5×) and re-checks the agent's expected reward at the real payout.
-6. **Stake and buy.** The stake comes from the staking ladder. In shadow mode the bot only logs and settles the trade against the real market, without buying.
+1. **The council votes.** Twelve models and a "no-edge" baseline each lean RISE or FALL for 1, 2, ... 10 minutes. Each model's vote is weighted by how well it has scored recently.
+2. **The rule: agreement.** A length qualifies when **more than 65%** of the model weight (`COUNCIL_MIN_AGREEMENT`) agrees on a side. The side with the most qualifying agreement is traded. Probabilities are computed and shown in `/stats`, but **never** gate a trade.
+3. **The Monte Carlo picks the length.** Among the qualifying lengths, it simulates 20,000 paths and picks the one where the chosen side wins most often. A shorter length wins a near-tie. It has no minimum: it only ranks.
+4. **The reward agent.** It keeps the Monte Carlo's length, or switches to one with a proven better record in this situation (symbol × agreement band).
+5. **Deriv quote.** The bot gets a real CALL/PUT price and refuses anything paying below `MIN_PAYOUT_MULTIPLIER` (1.5×).
+6. **The agent's veto.** It takes the trade unless its **own trade record** in this situation and length (at least 10 trades) loses money at that payout. Until it has that evidence, it always takes.
+7. **Stake and buy.** The stake comes from the staking ladder. In shadow mode the bot only logs and settles the trade against the real market, without buying.
 
 ## The council: what each model is and why it's there
 
@@ -40,14 +41,15 @@ The models are chosen to disagree in useful ways: some follow trends, some bet o
 **Loop 1, every minute, from the market.** Every model's forecast for every length is settled once its time has passed, at about 120 settlements a minute per symbol.
 - **Weights (Hedge / multiplicative weights):** w = exp(−recent log-loss). A model whose probabilities were sharp and right gains weight (reward); one that was confident and wrong loses it (punishment). Old results fade (4-hour half-life).
 - **Calibrators:** an online least-squares fit, per model and length, of what actually happened against what the model said. It learns how much each signal is worth, and in which direction. Indicator models start with zero trust and must earn it.
-- **Self-calibration:** the council also scores its own pooled calls and scales its confidence to match how they turned out. If its calls have been no better than chance, its probabilities collapse toward 50% and it stops trading.
+- **Self-trust (information only):** the council also scores its own pooled calls and reports, per length, how much of its forecast has held up. It is shown in `/stats` and never blocks a trade.
 - **Logistic learner:** retrained by stochastic gradient descent on every settled prediction.
 
-**Loop 2, every trade, from the money (reinforcement learning).** A contextual multi-armed bandit with Thompson sampling.
-- **Situation:** symbol × call strength (mild / firm / strong) × agreement (split / agree).
+**Loop 2, every trade, from the money (reinforcement learning).** A contextual multi-armed bandit.
+- **Situation:** symbol × agreement band (65–75%, 75–85%, 85%+).
 - **Arms:** the contract lengths.
-- **Learning:** each settled trade is a reward (profit) or a punishment (lost stake) for that situation and length. Beliefs start from the Monte Carlo's estimate and move with every real result.
-- **Decision:** the agent draws a plausible win rate from its belief. It skips if that draw expects to lose money at the real payout, and switches length once it has evidence another length pays better in this situation. The random draw keeps a little exploration, so a punished situation can recover when the market changes.
+- **Learning:** each settled trade is a reward (profit) or a punishment (lost stake) for that situation and length.
+- **Innocent until proven guilty:** no model probability feeds the agent, only its own results. With fewer than 10 trades of evidence it always takes the trade. After that, it skips only if its record there loses money at the real payout.
+- **Exploration:** a punished situation is still retried now and then (Thompson sampling), so it can recover when the market changes. The agent switches length only when another one has a proven better record.
 - **Restarts:** the agent rebuilds its memory from the trade journal at every startup, so learning is never lost. The council retrains on about 3.5 days of candles in about 16 seconds.
 
 ## The Monte Carlo (duration choice)
@@ -81,9 +83,7 @@ Optional tuning:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `COUNCIL_MIN_PROB` | 0.55 | higher = fewer, stronger calls |
-| `COUNCIL_MIN_AGREEMENT` | 0.60 | higher = more models must agree |
-| `MC_MIN_WIN_PROB` | 0.55 | Monte Carlo bar at the chosen length |
+| `COUNCIL_MIN_AGREEMENT` | 0.65 | THE rule: trade when more than this share of model weight agrees |
 | `MC_PATHS` | 20000 | simulation size |
 | `MC_DRIFT_UNCERTAINTY` | 0.5 | how much the simulation doubts the council's drift |
 | `MIN_PAYOUT_MULTIPLIER` | 1.5 | refuse quotes paying less |
@@ -100,15 +100,15 @@ Optional tuning:
 - `BOT READY -- the council decides at every 1-minute close`
 
 **Each trade:**
-- `COUNCIL RISE: strength=0.71 agreement=1.00 | MONTE CARLO 20000 paths ...: 1m:0.61 ... 10m:0.75 -> 9m | AGENT TAKES IT (RDBULL|strong|agree) -> 9m | payout 1.90x stake 1.0`
+- `COUNCIL RISE: 78% of model weight agrees (lengths agreed: 3,4,5,6) | MONTE CARLO 20000 paths: 3m:0.53 4m:0.54 ... -> 5m | AGENT TAKES THE MONTE CARLO LENGTH -> 5m | AGENT TAKES IT (learning: 0/10 trades of evidence for 5m here) | payout 1.95x stake 0.35`
 - `SHADOW TRADE RISE 9m` or `TRADE EXECUTED RISE 9m`
-- `SETTLED (...): WIN pnl=+0.90 | agent rewarded for 9m in 'RDBULL|strong|agree'`
+- `SETTLED (...): WIN pnl=+0.33 | agent rewarded for 5m in 'RDBULL|agree 75-85%'`
 
-**While waiting:** `WAITING: NO CONSENSUS ...`, `MONTE CARLO: no length reaches ...` or `AGENT SKIPS ...`
+**While waiting:** `WAITING: AGREEMENT 61% (needs more than 65%; best FALL 3m)` or `AGENT SKIPS ...`
 
 **`/stats`** on the service URL shows:
 - results (shadow and executed: win rate, predicted, implied, P&L);
-- per symbol: every model's current weight, view and recent hit rate, the pooled rise probability and agreement for each length, the current regime and the council's self-trust;
+- per symbol: every model's current weight, view and recent hit rate, the lean and agreement for each length, the current regime (probabilities shown for information only);
 - the reward agent's record per situation and length.
 
 ## Files
