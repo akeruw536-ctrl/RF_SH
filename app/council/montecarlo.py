@@ -3,12 +3,13 @@ Duration selector: an advanced Monte Carlo of the next D minutes.
 
 Once the council has chosen RISE or FALL, this simulates N price paths at
 tick resolution and counts, for every contract length d = 1..D, how often the
-chosen side would win (exit strictly above / below entry). The length with
-the highest win rate is chosen; a shorter length wins any near-tie (within
-one Monte Carlo standard error), because it ties up the account for less time.
+chosen side would win (exit strictly above / below entry). Among the lengths
+the council agreed on, the one with the highest simulated win rate is chosen;
+a shorter length wins any near-tie (within one Monte Carlo standard error).
+There is no minimum win rate: the Monte Carlo only ranks lengths.
 
 What each path contains:
-  * Drift  -- the council's own pooled forecast, converted to an expected move
+  * Drift  -- the models' weighted forecast, converted to an expected move
               per minute: E(d) = z(d) * sigma(d), spread across that minute's ticks.
   * Drift uncertainty -- every path scales that drift by its own random factor
               ~ N(1, DRIFT_UNCERTAINTY^2): the council's estimate is itself
@@ -58,8 +59,9 @@ def choose_duration(council, direction: str, allowed: list[int], paths: int = 20
     spm = max(1, min(60, int(round(60 / max(tick_seconds, 0.5)))))
     n = max(2000, int(paths))
 
-    # council drift curve -> expected log move added during each minute
-    expected = v.drift_z * v.sig                                   # E[move by d]
+    # the models' weighted forecast (not scaled by self-trust) -> expected
+    # log move added during each minute
+    expected = v.raw_z * v.sig                                     # E[move by d]
     per_minute = np.diff(np.concatenate([[0.0], expected]))
 
     vol = council.vol

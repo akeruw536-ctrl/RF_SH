@@ -89,12 +89,12 @@ class Config:
 
     # --- council ---
     # 1-minute candles replayed at startup so the council arrives already
-    # trained (5000 = about 3.5 days, Deriv's maximum per request)
-    council_history_minutes: int = int(os.getenv("COUNCIL_HISTORY_MINUTES", "5000"))
-    # pooled probability the chosen side must reach at a length for it to count
-    council_min_prob: float = float(os.getenv("COUNCIL_MIN_PROB", "0.55"))
-    # weight share of models that must be on that side
-    council_min_agreement: float = float(os.getenv("COUNCIL_MIN_AGREEMENT", "0.60"))
+    # trained. Fetched backwards in pages (Deriv sends ~2000 per request).
+    # 10080 = 7 days; each 1000 minutes adds ~2s of startup per symbol.
+    council_history_minutes: int = int(os.getenv("COUNCIL_HISTORY_MINUTES", "10080"))
+    # THE trading rule: open a trade when MORE than this share of the model
+    # weight agrees on a side (0.65 = more than 65%)
+    council_min_agreement: float = float(os.getenv("COUNCIL_MIN_AGREEMENT", "0.65"))
     # settled predictions a length needs before the council trusts itself there
     council_min_scored: int = int(os.getenv("COUNCIL_MIN_SCORED", "300"))
 
@@ -103,8 +103,6 @@ class Config:
     # spread of the per-path drift factor ~ N(1, x^2): how much the council's
     # own drift estimate is doubted inside the simulation
     mc_drift_uncertainty: float = float(os.getenv("MC_DRIFT_UNCERTAINTY", "0.5"))
-    # the Monte Carlo win probability at the chosen length must reach this
-    mc_min_win_prob: float = float(os.getenv("MC_MIN_WIN_PROB", "0.55"))
 
     # --- quote sanity ---
     # never buy a quote paying less than this multiple of the stake
@@ -152,13 +150,10 @@ class Config:
             problems.append("SYMBOLS is empty.")
         if not self.durations or max(self.durations) > 60:
             problems.append("DURATIONS must list minutes between 1 and 60 (e.g. 1-10).")
-        for name, v in (("COUNCIL_MIN_PROB", self.council_min_prob), ("MC_MIN_WIN_PROB", self.mc_min_win_prob)):
-            if not 0.5 <= v < 1.0:
-                problems.append(f"{name} must be between 0.50 and 1.")
-        if not 0.0 <= self.council_min_agreement <= 1.0:
-            problems.append("COUNCIL_MIN_AGREEMENT must be between 0 and 1.")
-        if self.council_history_minutes < 600:
-            problems.append("COUNCIL_HISTORY_MINUTES below 600: the regime model needs 10 hours to fit.")
+        if not 0.5 <= self.council_min_agreement < 1.0:
+            problems.append("COUNCIL_MIN_AGREEMENT must be between 0.50 and 1 (e.g. 0.65).")
+        if not 600 <= self.council_history_minutes <= 43200:
+            problems.append("COUNCIL_HISTORY_MINUTES must be 600-43200 (10 hours to 30 days).")
         if self.mc_paths < 2000:
             problems.append("MC_PATHS must be at least 2000.")
         if self.min_payout_multiplier < 1.0:

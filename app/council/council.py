@@ -28,6 +28,10 @@ slope (0..1.5) scales the pooled forecast before anything acts on it. If the
 council's calls have been no better than chance, the slope goes to ~0 and
 its probabilities collapse toward 50%.
 
+DECISIONS USE AGREEMENT ONLY: a side is taken when more than COUNCIL_MIN_AGREEMENT
+(65%) of the model weight agrees on it. Pooled probabilities and self-trust
+are still computed and shown in /stats, but never gate a trade.
+
 The council decides DIRECTION; montecarlo.py decides the DURATION.
 """
 from __future__ import annotations
@@ -56,6 +60,9 @@ class CouncilView:
     probs: np.ndarray             # (models+1, D) each model's P(rise)
     weights: np.ndarray           # (models+1, D)
     drift_z: np.ndarray           # pooled expected move in sigma(d) units
+    raw_pooled: np.ndarray        # P(rise) from the weighted models (what decisions use)
+    raw_z: np.ndarray             # the same, as an expected move in sigma(d) units
+    trust: np.ndarray             # self-trust per length -- reported in /stats only, never used to decide
     sig: np.ndarray               # sigma(d) forecast, log-return units
     price: float
     t: int
@@ -73,7 +80,7 @@ class Verdict:
 class Council:
     def __init__(self, D: int = 10, history: int = 6000, eta: float = 1.0,
                  loss_halflife: float = 240.0, cal_halflife: float = 720.0,
-                 prior_strength: float = 30.0, warmup: int = 120):
+                 prior_strength: float = 30.0, warmup: int = 120, trust_halflife: float = 2880.0):
         self.D = D
         self.models = build_models(D)
         self.names = [m.name for m in self.models] + [BASELINE]
@@ -84,6 +91,9 @@ class Council:
         self.eta = eta
         self.lam_loss = 0.5 ** (1 / loss_halflife)
         self.lam_cal = 0.5 ** (1 / cal_halflife)
+        # self-trust remembers longer than the per-model calibrators (2 days vs
+        # 12 hours) so one bad half-day can't switch the council off on its own
+        self.lam_trust = 0.5 ** (1 / trust_halflife)
         self.k = prior_strength
         self.b0 = np.array([1.0 if m.structural else 0.0 for m in self.models])[:, None] * np.ones((1, D))
         self.sxy = np.zeros((self.M, D))
@@ -139,16 +149,20 @@ class Council:
         logit = np.log(probs / (1 - probs))
         raw = 1 / (1 + np.exp(-(w * logit).sum(axis=0)))
         raw_z = np.array([_ppf_scalar(p) for p in raw])
-        drift_z = self.pool_slope() * raw_z
+        trust = self.pool_slope()
+        drift_z = trust * raw_z
         pooled = np.clip(_norm_cdf(drift_z), 0.02, 0.98)
-        side = np.sign(pooled - 0.5)
+        # agreement is measured against the council's raw lean, so it stays
+        # meaningful even when self-trust has pulled the probability to 50%
+        side = np.sign(raw - 0.5)
         agree_mask = np.sign(probs[:-1] - 0.5) == side[None, :]
         wm = w[:-1]
         agreement = (wm * agree_mask).sum(axis=0) / np.maximum(wm.sum(axis=0), 1e-12)
         self.pending.append({"t": self.t, "lp": x, "sig": ctx.sig.copy(), "scores": scores,
                              "probs": probs, "aux": [m.aux() for m in self.models], "raw_z": raw_z})
         self.view = CouncilView(pooled=pooled, agreement=agreement, probs=probs, weights=w,
-                                drift_z=drift_z, sig=ctx.sig, price=close, t=self.t)
+                                drift_z=drift_z, sig=ctx.sig, price=close, t=self.t,
+                                raw_pooled=raw, raw_z=raw_z, trust=trust)
         return self.view
 
     def _settle(self, x_now: float) -> None:
@@ -174,8 +188,8 @@ class Council:
             for m, a in zip(self.models, e["aux"]):
                 if a is not None:
                     m.learn(d, a, up)
-            self.pxy[j] = self.lam_cal * self.pxy[j] + e["raw_z"][j] * zr
-            self.pxx[j] = self.lam_cal * self.pxx[j] + e["raw_z"][j] ** 2
+            self.pxy[j] = self.lam_trust * self.pxy[j] + e["raw_z"][j] * zr
+            self.pxx[j] = self.lam_trust * self.pxx[j] + e["raw_z"][j] ** 2
             self.pzz[j] = 0.99 * self.pzz[j] + 0.01 * e["raw_z"][j] ** 2
             self.scored[j] += 1
 
@@ -185,31 +199,41 @@ class Council:
         return np.clip((self.pxy + k * self.pool_prior_slope) / (self.pxx + k), 0.0, 1.5)
 
     # ------------------------------------------------------------ decision
-    def verdict(self, min_prob: float, min_agreement: float, min_scored: int,
-                durations: list[int]) -> Verdict:
-        """Rise, fall or wait. Only lengths with enough settled predictions
-        count. The side is chosen by the strength-weighted vote across them."""
+    def verdict(self, min_agreement: float, min_scored: int, durations: list[int]) -> Verdict:
+        """Rise, fall or wait, decided by AGREEMENT alone: a length qualifies
+        when more than `min_agreement` of the model weight (baseline excluded)
+        sits on the same side. The side with the most qualifying agreement
+        wins; its qualifying lengths go to the Monte Carlo."""
         v = self.view
         if v is None:
             return Verdict(None, "COUNCIL WARMING UP")
-        trusted = [d for d in durations if self.scored[d - 1] >= min_scored]
-        if not trusted:
+        ready = [d for d in durations if self.scored[d - 1] >= min_scored]
+        if not ready:
             need = max(0, min_scored - int(max(self.scored[d - 1] for d in durations)))
             return Verdict(None, f"COUNCIL LEARNING ({need} more settled predictions needed)")
-        p = np.array([v.pooled[d - 1] for d in trusted])
-        lean = float(np.sum(p - 0.5))
-        side_up = lean > 0
-        side_p = p if side_up else 1 - p
-        agree = np.array([v.agreement[d - 1] if (v.pooled[d - 1] > 0.5) == side_up else 0.0 for d in trusted])
-        ok = [(d, sp, ag) for d, sp, ag in zip(trusted, side_p, agree) if sp >= min_prob and ag >= min_agreement]
-        direction = "RISE" if side_up else "FALL"
-        if not ok:
-            best = int(np.argmax(side_p))
-            return Verdict(None, f"NO CONSENSUS (best {direction} {trusted[best]}m: p={side_p[best]:.3f}, "
-                                 f"agree={agree[best]:.2f})")
-        strength = float(np.mean([sp for _, sp, _ in ok]))
-        agreement = float(np.mean([ag for _, _, ag in ok]))
-        return Verdict(direction, "COUNCIL AGREES", strength, agreement, [d for d, _, _ in ok])
+        votes = {"RISE": [], "FALL": []}
+        best = None
+        for d in ready:
+            raw, agree = float(v.raw_pooled[d - 1]), float(v.agreement[d - 1])
+            if raw == 0.5:
+                continue
+            side = "RISE" if raw > 0.5 else "FALL"
+            if best is None or agree > best[2]:
+                best = (side, d, agree)
+            if agree > min_agreement:
+                votes[side].append((d, agree, max(raw, 1 - raw)))
+        if not votes["RISE"] and not votes["FALL"]:
+            if best is None:
+                return Verdict(None, "NO LEAN: the models are split evenly")
+            return Verdict(None, f"AGREEMENT {best[2]:.0%} (needs more than {min_agreement:.0%}; "
+                                 f"best {best[0]} {best[1]}m)")
+        score = {side: sum(a for _, a, _ in vs) for side, vs in votes.items()}
+        direction = "RISE" if score["RISE"] >= score["FALL"] else "FALL"
+        chosen = votes[direction]
+        return Verdict(direction, "COUNCIL AGREES",
+                       strength=float(np.mean([p for _, _, p in chosen])),
+                       agreement=float(np.mean([a for _, a, _ in chosen])),
+                       eligible=[d for d, _, _ in chosen])
 
     # ------------------------------------------------------------- reports
     def leaderboard(self, d: int, top: int = 13) -> list[dict]:

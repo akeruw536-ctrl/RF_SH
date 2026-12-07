@@ -22,11 +22,15 @@ class FakeClient:
         self.subscribed, self.forgotten = {}, []
         self.spots, self.portfolio_contracts, self.contracts = {}, [], {}
 
-    async def get_candle_history(self, symbol, granularity, count):
+    async def get_candle_history(self, symbol, granularity, count, end="latest"):
+        """Like Deriv: at most 2000 candles per request, ending at `end`."""
+        self.candle_requests = getattr(self, "candle_requests", 0) + 1
         n = len(self.closes)
         start = NOW - n * 60
         out = [{"epoch": start + i * 60, "open": c, "high": c, "low": c, "close": c} for i, c in enumerate(self.closes)]
-        return out[-count:]
+        if end != "latest":
+            out = [cd for cd in out if cd["epoch"] <= int(end)]
+        return out[-min(count, 2000):]
 
     async def get_tick_spacing(self, symbol):
         return 2.0
@@ -113,9 +117,9 @@ def test_council_decides_and_records_a_shadow_rise_fall_trade(bot, market):
     assert i is not None, bot.last_decision
     (t,) = bot.storage.recent_trades()
     assert t["direction"] in ("RISE", "FALL") and t["contract_type"] == ("CALL" if t["direction"] == "RISE" else "PUT")
-    assert 1 <= t["duration_minutes"] <= 10 and t["mc_p_win"] >= 0.55
+    assert 1 <= t["duration_minutes"] <= 10 and t["agreement"] > 0.65
     assert t["rl_context"].startswith("RDBEAR|") and t["shadow"] == 1
-    assert t["model_version"] == "rf-council-v1" and "Hidden Markov" in t["council_json"]
+    assert t["model_version"] == "rf-council-v2-agreement" and "Hidden Markov" in t["council_json"]
     assert bot.client.bought == []                         # shadow never buys
     assert bot.client.proposals[-1][1] == t["direction"]
 
@@ -169,7 +173,7 @@ def test_refused_quote_is_journaled_and_backs_off(bot, market):
     with bot.storage.engine.begin() as c:
         from sqlalchemy import text
         reasons = [r[0] for r in c.execute(text("select rejection_reason from rejected_signals"))]
-    assert reasons and reasons[0].startswith(("QUOTE REFUSED", "AGENT SKIPS AT REAL PAYOUT"))
+    assert reasons and reasons[0].startswith("QUOTE REFUSED")
     assert bot._next_allowed["RDBEAR"] > time.time()
 
 
@@ -228,8 +232,33 @@ def test_stats_show_the_council_and_the_agent(bot, market):
     s = bot.stats()
     c = s["council"]["RDBEAR"]
     assert len(c["models_at_6m"]) == 13 and c["regime"]
-    assert set(c["p_rise_by_length"]) == set(range(1, 11))
+    assert set(c["agreement_by_length"]) == set(range(1, 11))
     assert "trades_learned" in s["reward_agent"] and s["bot"] == "RF Rise/Fall council"
+
+
+def test_history_is_fetched_backwards_in_pages_until_full(bot, market):
+    bot.client.closes = list(market[:3200])
+    got = asyncio.run(bot._history("RDBEAR", 3000))
+    assert len(got) == 3000 and bot.client.candle_requests == 2       # 2000 + 1000
+    epochs = [c["epoch"] for c in got]
+    assert epochs == sorted(epochs) and len(set(epochs)) == 3000
+    assert np.diff(epochs).max() == 60                                # no holes between pages
+
+
+def test_history_stops_when_deriv_has_no_older_data(bot, market):
+    bot.client.closes = list(market[:2500])
+    bot.client.candle_requests = 0
+    got = asyncio.run(bot._history("RDBEAR", 10080))
+    assert len(got) == 2500 and bot.client.candle_requests <= 3
+
+
+def test_warm_up_trains_on_the_full_history(bot, market):
+    from app.council.council import Council
+    bot.councils["RDBEAR"] = Council(D=10)
+    bot.client.closes = list(market[:3200])
+    bot.cfg.council_history_minutes = 3100
+    asyncio.run(bot._warm_council("RDBEAR"))
+    assert bot.councils["RDBEAR"].t == 3100                         # forming candle excluded
 
 
 def test_health_is_ok_while_warming_and_goes_stale_after(bot):

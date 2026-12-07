@@ -515,11 +515,14 @@ class DerivClient:
             self._pending.pop(req_id, None)
 
     # ------------------------------------------------------------ high level
-    async def get_candle_history(self, symbol: str, granularity_seconds: int, count: int) -> list[dict]:
+    async def get_candle_history(self, symbol: str, granularity_seconds: int, count: int,
+                                 end: int | str = "latest") -> list[dict]:
+        """Up to `count` candles ending at `end` (epoch or "latest"), oldest
+        first. Deriv returns at most ~2000 per request; page with `end`."""
         resp = await self.send({
             "ticks_history": symbol, "style": "candles",
             "granularity": granularity_seconds, "count": min(count, 5000),
-            "end": "latest", "adjust_start_time": 1,
+            "end": end, "adjust_start_time": 1,
         })
         raw = resp.get("candles", [])
         out = []
